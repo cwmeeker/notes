@@ -1,0 +1,141 @@
+================================================================================
+3-HOST PACEMAKER/COROSYNC + KVM CONTROL-PLANE VMs + K3S CLUSTER SETUP
+================================================================================
+
+DESIGN NOTES & PLACEHOLDERS
+- Example bare-metal hosts: bm1 (10.10.10.11), bm2 (10.10.10.12), bm3 (10.10.10.13)
+- Example K3s control-plane VMs: k3s-cp-1 (10.10.10.21), k3s-cp-2 (10.10.10.22), k3s-cp-3 (10.10.10.23)
+- Example control-plane VIP/LB endpoint: 10.10.10.100 (port 6443)
+- Distro commands below use RHEL/Fedora dnf, firewalld, and pcs (adjust package/firewall commands for SUSE zypper or Debian/Ubuntu apt).
+- Utilization cap logic: Each host has cp-slot=2 and each VM has cp-slot=1 with placement-strategy=utilization, allowing up to 2 VMs on a single host during failover while preventing all 3 VMs from landing on one host.
+- Replace CHANGE_ME_STRONG_CLUSTER_TOKEN and all IP/hostname/image placeholders with your real values before running.
+
+--------------------------------------------------------------------------------
+STEP 1: CLUSTER THE 3 BARE-METAL HOSTS WITH PACEMAKER & UTILIZATION CAPS
+--------------------------------------------------------------------------------
+Run on bm1, bm2, and bm3 (adjust hostname per node):
+
+sudo hostnamectl set-hostname bm1
+sudo timedatectl set-ntp true
+sudo dnf install -y pacemaker corosync pcs resource-agents fence-agents-all
+sudo passwd hacluster
+sudo systemctl enable --now pcsd
+sudo firewall-cmd --permanent --add-service=high-availability
+sudo firewall-cmd --reload
+
+Verification (on each host):
+timedatectl status | grep "synchronized"
+systemctl is-active pcsd
+
+Run from bm1 only to authenticate, initialize the cluster, and configure cp-slot=2 per host:
+
+sudo pcs host auth bm1 addr=10.10.10.11 bm2 addr=10.10.10.12 bm3 addr=10.10.10.13 -u hacluster
+sudo pcs cluster setup k3s-bm-ha bm1 addr=10.10.10.11 bm2 addr=10.10.10.12 bm3 addr=10.10.10.13
+sudo pcs cluster start --all
+sudo pcs cluster enable --all
+
+sudo pcs node utilization bm1 cp-slot=2
+sudo pcs node utilization bm2 cp-slot=2
+sudo pcs node utilization bm3 cp-slot=2
+sudo pcs property set placement-strategy=utilization
+
+Verification (from bm1):
+sudo pcs status
+sudo pcs property config
+
+--------------------------------------------------------------------------------
+STEP 2: DEPLOY KVM/LIBVIRT AND PROVISION THE 3 CONTROL-PLANE VMs
+--------------------------------------------------------------------------------
+Run on bm1, bm2, and bm3:
+
+sudo dnf install -y @virtualization virt-install libvirt-client
+sudo systemctl enable --now virtqemud.socket
+
+Verification (on each host):
+sudo virsh -c qemu:///system uri
+
+Provision each VM on its corresponding bare-metal host (requires pre-staged image and bridge br0):
+
+# On bm1 (repeat on bm2 for k3s-cp-2 and bm3 for k3s-cp-3):
+sudo virt-install \
+  --name k3s-cp-1 \
+  --memory 4096 \
+  --vcpus 2 \
+  --disk path=/var/lib/libvirt/images/k3s-cp-1.qcow2,size=40,bus=virtio \
+  --import \
+  --os-variant ubuntu24.04 \
+  --network bridge=br0,model=virtio \
+  --graphics none \
+  --noautoconsole
+
+Verification (on each host):
+sudo virsh -c qemu:///system list --all
+
+Register the 3 VMs as Pacemaker VirtualDomain resources with cp-slot=1 each (run from bm1):
+
+sudo pcs resource create vm-k3s-cp-1 ocf:heartbeat:VirtualDomain \
+  config="/etc/libvirt/qemu/k3s-cp-1.xml" \
+  hypervisor="qemu:///system" \
+  op monitor interval="15s" \
+  --group k3s-cp-group
+
+sudo pcs resource create vm-k3s-cp-2 ocf:heartbeat:VirtualDomain \
+  config="/etc/libvirt/qemu/k3s-cp-2.xml" \
+  hypervisor="qemu:///system" \
+  op monitor interval="15s"
+
+sudo pcs resource create vm-k3s-cp-3 ocf:heartbeat:VirtualDomain \
+  config="/etc/libvirt/qemu/k3s-cp-3.xml" \
+  hypervisor="qemu:///system" \
+  op monitor interval="15s"
+
+sudo pcs resource utilization vm-k3s-cp-1 cp-slot=1
+sudo pcs resource utilization vm-k3s-cp-2 cp-slot=1
+sudo pcs resource utilization vm-k3s-cp-3 cp-slot=1
+
+Verification (from bm1):
+sudo pcs status
+
+--------------------------------------------------------------------------------
+STEP 3: DEPLOY K3S CONTROL PLANE ON THE VMs & JOIN BARE METAL AS WORKERS
+--------------------------------------------------------------------------------
+Ensure 10.10.10.100:6443 routes/load-balances to the control-plane VMs, then bootstrap K3s with embedded etcd:
+
+# 1. On k3s-cp-1 (10.10.10.21):
+curl -sfL https://get.k3s.io | \
+  K3S_TOKEN="CHANGE_ME_STRONG_CLUSTER_TOKEN" \
+  sh -s - server \
+    --cluster-init \
+    --tls-san=10.10.10.100 \
+    --node-ip=10.10.10.21
+
+# 2. On k3s-cp-2 (10.10.10.22):
+curl -sfL https://get.k3s.io | \
+  K3S_TOKEN="CHANGE_ME_STRONG_CLUSTER_TOKEN" \
+  sh -s - server \
+    --server https://10.10.10.100:6443 \
+    --tls-san=10.10.10.100 \
+    --node-ip=10.10.10.22
+
+# 3. On k3s-cp-3 (10.10.10.23):
+curl -sfL https://get.k3s.io | \
+  K3S_TOKEN="CHANGE_ME_STRONG_CLUSTER_TOKEN" \
+  sh -s - server \
+    --server https://10.10.10.100:6443 \
+    --tls-san=10.10.10.100 \
+    --node-ip=10.10.10.23
+
+Verification (from k3s-cp-1):
+sudo k3s kubectl get nodes
+
+Join bm1 (10.10.10.11), bm2 (10.10.10.12), and bm3 (10.10.10.13) as K3s worker (agent) nodes:
+
+# Run on bm1 (set --node-ip to 10.10.10.12 on bm2 and 10.10.10.13 on bm3):
+curl -sfL https://get.k3s.io | \
+  K3S_TOKEN="CHANGE_ME_STRONG_CLUSTER_TOKEN" \
+  sh -s - agent \
+    --server https://10.10.10.100:6443 \
+    --node-ip=10.10.10.11
+
+Final Verification (from a control-plane VM):
+sudo k3s kubectl get nodes -o wide
