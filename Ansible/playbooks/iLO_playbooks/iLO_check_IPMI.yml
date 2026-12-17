@@ -1,0 +1,39 @@
+---
+- name: Check IPMI over LAN status on HPE iLO via Redfish
+  hosts: ilo_hosts
+  gather_facts: false
+  connection: local
+
+  vars:
+    ilo_username: "{{ lookup('env', 'ILO_USER') | default('Administrator', true) }}"
+    ilo_password: "{{ lookup('env', 'ILO_PASS') }}"
+    ilo_validate_certs: false
+    ilo_manager_id: "1"
+
+  tasks:
+    - name: Ensure iLO password is provided
+      ansible.builtin.assert:
+        that:
+          - ilo_password | length > 0
+        fail_msg: "Set ILO_PASS in the environment or pass -e ilo_password=..."
+
+    - name: Query ManagerNetworkProtocol from iLO
+      ansible.builtin.uri:
+        url: "https://{{ ilo_host | default(inventory_hostname) }}/redfish/v1/Managers/{{ ilo_manager_id }}/NetworkProtocol/"
+        method: GET
+        user: "{{ ilo_username }}"
+        password: "{{ ilo_password }}"
+        force_basic_auth: true
+        validate_certs: "{{ ilo_validate_certs }}"
+        headers:
+          Accept: "application/json"
+        return_content: true
+        status_code: 200
+      register: net_proto
+
+    - name: Display IPMI over LAN setting
+      ansible.builtin.debug:
+        msg:
+          host: "{{ ilo_host | default(inventory_hostname) }}"
+          ipmi_over_lan_enabled: "{{ net_proto.json.IPMI.ProtocolEnabled | default('unknown') }}"
+          ipmi_port: "{{ net_proto.json.IPMI.Port | default('unknown') }}"
