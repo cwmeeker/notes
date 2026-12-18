@@ -1,4 +1,5 @@
 ---
+
 - name: Check IPMI over LAN status on HPE iLO via Redfish
   hosts: ilo_hosts
   gather_facts: false

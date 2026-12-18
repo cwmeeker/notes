@@ -1,0 +1,38 @@
+---
+
+- hosts: all
+  gather_facts: no
+
+  tasks:
+
+    - name: Disable SSH on the iLO
+      uri:
+        method: PATCH
+        headers:
+          Content-Type: "application/json"
+        user: "{{ ilo_username }}"
+        password: "{{ ilo_password }}"
+        url: "https://{{ ilo_ipv4 }}/redfish/v1/Managers/1/NetworkService/"
+        src: roles/iLO/files/ssh/disable_ssh.json
+        force_basic_auth: yes
+        validate_certs: no
+      register: patch_result
+      delegate_to: localhost
+
+    - name: Reset the iLO for the change to take effect
+      uri:
+        method: POST
+        headers:
+          Content-Type: "application/json"
+        user: "{{ ilo_username }}"
+        password: "{{ ilo_password }}"
+        url: "https://{{ ilo_ipv4 }}/redfish/v1/Managers/1/Actions/Manager.Reset"
+        src: roles/iLO/files/ssh/reset_ilo.json
+        force_basic_auth: yes
+        validate_certs: no
+      register: ilo_reset_result
+      delegate_to: localhost
+
+    - name: Result of iLO Reset
+      debug:
+        var: ilo_reset_result.json.error
